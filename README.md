@@ -4,12 +4,44 @@ local UPDATE_INTERVAL = 0.25
 local Players = game:GetService("Players")
 local player = Players.LocalPlayer
 local Lighting = game:GetService("Lighting")
+local HttpService = game:GetService("HttpService")
+
+-- Configuração persistente via funções de arquivo do executor.
+local CONFIG_FILE = "WolfESP_config.json"
+local savedConfig = {}
+local canUseFiles = type(readfile) == "function" and type(writefile) == "function"
+if canUseFiles then
+    pcall(function()
+        local decoded = HttpService:JSONDecode(readfile(CONFIG_FILE))
+        if type(decoded) == "table" then
+            savedConfig = decoded
+        end
+    end)
+end
+if type(savedConfig) ~= "table" then savedConfig = {} end
+local function savedBool(key, fallback)
+    local value = savedConfig[key]
+    if type(value) == "boolean" then return value end
+    return fallback
+end
+local function savedNumber(key, fallback)
+    local value = tonumber(savedConfig[key])
+    return value and math.clamp(math.floor(value + 0.5), 1, 2000) or fallback
+end
 
 -- Evita que execuções anteriores deixem ESPs ou filtros visuais presos.
 local oldGui = player:WaitForChild("PlayerGui"):FindFirstChild("JoaoESPMenu")
 if oldGui then oldGui:Destroy() end
-local oldNightVision = Lighting:FindFirstChild("JoaoESP_GreenNightVision")
+local oldNightVision = Lighting:FindFirstChild("JoaoESP_NightVision")
 if oldNightVision then oldNightVision:Destroy() end
+local oldGreenVision = Lighting:FindFirstChild("JoaoESP_GreenNightVision")
+if oldGreenVision then oldGreenVision:Destroy() end
+local oldNightVisionBloom = Lighting:FindFirstChild("JoaoESP_NightVisionBloom")
+if oldNightVisionBloom then oldNightVisionBloom:Destroy() end
+
+-- Restaura iluminação alterada por uma execução anterior, se houver.
+local oldNightVisionState = Lighting:FindFirstChild("JoaoESP_NightVisionState")
+if oldNightVisionState then oldNightVisionState:Destroy() end
 
 local playerHighlights = {}
 local playerBillboards = {}
@@ -30,17 +62,115 @@ end
 -- Highlights e identificações individuais dos jogadores são criados sob demanda.
 
 -- Menu compacto para controlar cada aura separadamente.
-local playersEnabled = false
-local showJoaoName = false
-local showJoaoHP = false
-local showJoaoDistance = false
-local showJoaoItem = false
+local playersEnabled = savedBool("playersEnabled", false)
+local showJoaoName = savedBool("showJoaoName", false)
+local showJoaoHP = savedBool("showJoaoHP", false)
+local showJoaoDistance = savedBool("showJoaoDistance", false)
+local showJoaoItem = savedBool("showJoaoItem", false)
+local nightVisionEnabled = savedBool("nightVisionEnabled", false)
+local nightVisionEffect = Instance.new("ColorCorrectionEffect")
+nightVisionEffect.Name = "JoaoESP_NightVision"
+nightVisionEffect.Enabled = false
+-- Visual clássico de intensificador noturno: imagem monocromática verde,
+-- contraste forte e ganho de luminosidade.
+nightVisionEffect.TintColor = Color3.fromRGB(105, 255, 125)
+nightVisionEffect.Saturation = -1
+nightVisionEffect.Contrast = 0.48
+nightVisionEffect.Brightness = 0.22
+nightVisionEffect.Parent = Lighting
+
+local nightVisionBloom = Instance.new("BloomEffect")
+nightVisionBloom.Name = "JoaoESP_NightVisionBloom"
+nightVisionBloom.Enabled = false
+nightVisionBloom.Intensity = 0.38
+nightVisionBloom.Size = 32
+nightVisionBloom.Threshold = 1.05
+nightVisionBloom.Parent = Lighting
+
+local originalLighting = {
+    Brightness = Lighting.Brightness,
+    Ambient = Lighting.Ambient,
+    OutdoorAmbient = Lighting.OutdoorAmbient,
+    ExposureCompensation = Lighting.ExposureCompensation,
+    EnvironmentDiffuseScale = Lighting.EnvironmentDiffuseScale,
+    EnvironmentSpecularScale = Lighting.EnvironmentSpecularScale,
+}
+
+local nightVisionOverlay
+local function setNightVision(enabled)
+    nightVisionEnabled = enabled
+    nightVisionEffect.Enabled = enabled
+    nightVisionBloom.Enabled = enabled
+    if nightVisionOverlay then nightVisionOverlay.Visible = enabled end
+    if enabled then
+        Lighting.Brightness = math.max(originalLighting.Brightness, 5.5)
+        Lighting.Ambient = Color3.fromRGB(115, 205, 125)
+        Lighting.OutdoorAmbient = Color3.fromRGB(135, 220, 145)
+        Lighting.ExposureCompensation = math.max(originalLighting.ExposureCompensation, 1.8)
+        Lighting.EnvironmentDiffuseScale = 1
+        Lighting.EnvironmentSpecularScale = 0.2
+    else
+        for property, value in pairs(originalLighting) do
+            Lighting[property] = value
+        end
+    end
+end
 
 local gui = Instance.new("ScreenGui")
 gui.Name = "JoaoESPMenu"
 gui.ResetOnSpawn = false
 gui.DisplayOrder = 20
 gui.Parent = player:WaitForChild("PlayerGui")
+
+-- Linhas discretas de fósforo para dar aparência de visor NVG.
+nightVisionOverlay = Instance.new("Frame")
+nightVisionOverlay.Name = "NightVisionScanlines"
+nightVisionOverlay.Size = UDim2.fromScale(1, 1)
+nightVisionOverlay.BackgroundTransparency = 1
+nightVisionOverlay.BorderSizePixel = 0
+nightVisionOverlay.Visible = false
+nightVisionOverlay.Active = false
+nightVisionOverlay.ZIndex = 0
+nightVisionOverlay.Parent = gui
+nightVisionOverlay.Visible = nightVisionEnabled
+nightVisionEffect.Enabled = nightVisionEnabled
+nightVisionBloom.Enabled = nightVisionEnabled
+for i = 1, 90 do
+    local line = Instance.new("Frame")
+    line.Name = "Scanline"
+    line.BorderSizePixel = 0
+    line.BackgroundColor3 = Color3.fromRGB(105, 255, 135)
+    line.BackgroundTransparency = 0.94
+    line.Size = UDim2.new(1, 0, 0, 1)
+    line.Position = UDim2.new(0, 0, (i - 1) / 90, 0)
+    line.ZIndex = 0
+    line.Parent = nightVisionOverlay
+end
+
+-- Vinheta nas bordas para lembrar a visão através de um visor NVG.
+local function makeNVGShade(name, size, position, rotation)
+    local shade = Instance.new("Frame")
+    shade.Name = name
+    shade.Size = size
+    shade.Position = position
+    shade.BackgroundColor3 = Color3.fromRGB(2, 12, 5)
+    shade.BackgroundTransparency = 0.18
+    shade.BorderSizePixel = 0
+    shade.ZIndex = 1
+    shade.Parent = nightVisionOverlay
+    local gradient = Instance.new("UIGradient")
+    gradient.Rotation = rotation
+    gradient.Transparency = NumberSequence.new({
+        NumberSequenceKeypoint.new(0, 0.05),
+        NumberSequenceKeypoint.new(1, 1),
+    })
+    gradient.Parent = shade
+end
+makeNVGShade("NVGTopShade", UDim2.new(1, 0, 0, 85), UDim2.fromScale(0, 0), 90)
+makeNVGShade("NVGBottomShade", UDim2.new(1, 0, 0, 85), UDim2.new(0, 0, 1, -85), 270)
+makeNVGShade("NVGLeftShade", UDim2.new(0, 75, 1, 0), UDim2.fromScale(0, 0), 0)
+makeNVGShade("NVGRightShade", UDim2.new(0, 75, 1, 0), UDim2.new(1, -75, 0, 0), 180)
+setNightVision(nightVisionEnabled)
 
 local panel = Instance.new("Frame")
 panel.Name = "Painel"
@@ -109,7 +239,7 @@ end
 local joaoButton = makeToggle("TogglePlayers", 38, Color3.fromRGB(145, 90, 245), "Jogadores: LIGADO")
 
 -- Filtro de vários jogadores, separados por vírgula.
-local playerFilter = ""
+local playerFilter = type(savedConfig.playerFilter) == "string" and savedConfig.playerFilter or ""
 local filterBox = Instance.new("TextBox")
 filterBox.Name = "FiltroJogadores"
 filterBox.Size = UDim2.new(1, -20, 0, 28)
@@ -118,7 +248,7 @@ filterBox.BackgroundColor3 = Color3.fromRGB(29, 25, 39)
 filterBox.BorderSizePixel = 0
 filterBox.PlaceholderText = "Nomes: slasher, john, farofa"
 filterBox.PlaceholderColor3 = Color3.fromRGB(155, 145, 170)
-filterBox.Text = ""
+filterBox.Text = playerFilter
 filterBox.TextColor3 = Color3.fromRGB(245, 240, 255)
 filterBox.Font = Enum.Font.Gotham
 filterBox.TextSize = 11
@@ -151,8 +281,8 @@ end
 
 local UserInputService = game:GetService("UserInputService")
 
-local function makeDistanceSlider(title, y, accent)
-    local value = 250
+local function makeDistanceSlider(title, y, accent, initialValue)
+    local value = initialValue or 250
 
     local label = Instance.new("TextLabel")
     label.Size = UDim2.new(1, -20, 0, 18)
@@ -243,7 +373,10 @@ local function makeDistanceSlider(title, y, accent)
     end)
 
     render()
-    return function() return value end
+    return function() return value end, function(newValue)
+        value = math.clamp(math.floor(tonumber(newValue) or value), 1, 2000)
+        render()
+    end
 end
 
 local function makeDiscordSwitch(name, labelText, y, getValue, setValue)
@@ -315,7 +448,7 @@ makeDiscordSwitch("ToggleJoaoItem", "Mostrar item segurado", 202,
     function() return showJoaoItem end,
     function(v) showJoaoItem = v end)
 
-local getJoaoDistance = makeDistanceSlider("Distância dos jogadores", 244, Color3.fromRGB(55, 190, 225))
+local getJoaoDistance, setJoaoDistance = makeDistanceSlider("Distância dos jogadores", 270, Color3.fromRGB(55, 190, 225), savedNumber("playerDistance", 250))
 
 local function refreshToggleButtons()
     joaoButton.Text = "Jogadores: " .. (playersEnabled and "LIGADO" or "DESLIGADO")
@@ -329,10 +462,10 @@ end)
 refreshToggleButtons()
 
 -- Botões independentes para os dois tipos de ESP.
-local registerEnabled = false
-local safesEnabled = false
-local registerButton = makeToggle("ToggleRegisterESP", 300, Color3.fromRGB(35, 145, 190), "Registers: LIGADO")
-local safesButton = makeToggle("ToggleSafesESP", 336, Color3.fromRGB(190, 135, 45), "Safes: LIGADO")
+local registerEnabled = savedBool("registerEnabled", false)
+local safesEnabled = savedBool("safesEnabled", false)
+local registerButton = makeToggle("ToggleRegisterESP", 326, Color3.fromRGB(35, 145, 190), "Registers: LIGADO")
+local safesButton = makeToggle("ToggleSafesESP", 362, Color3.fromRGB(190, 135, 45), "Safes: LIGADO")
 local function refreshTargetButtons()
     registerButton.Text = "Registers: " .. (registerEnabled and "LIGADO" or "DESLIGADO")
     registerButton.BackgroundColor3 = registerEnabled and Color3.fromRGB(119, 70, 210) or Color3.fromRGB(48, 43, 58)
@@ -349,12 +482,12 @@ safesButton.Activated:Connect(function()
 end)
 refreshTargetButtons()
 
-local getRegisterDistance = makeDistanceSlider("Distância dos registers", 380, Color3.fromRGB(55, 190, 225))
-local getSafesDistance = makeDistanceSlider("Distância dos safes", 426, Color3.fromRGB(255, 185, 65))
+local getRegisterDistance, setRegisterDistance = makeDistanceSlider("Distância dos registers", 406, Color3.fromRGB(55, 190, 225), savedNumber("registerDistance", 250))
+local getSafesDistance, setSafesDistance = makeDistanceSlider("Distância dos safes", 452, Color3.fromRGB(255, 185, 65), savedNumber("safesDistance", 250))
 
 -- ESP de ATMs: controle independente, com destaque roxo.
-local atmEnabled = false
-local atmButton = makeToggle("ToggleATMESP", 476, Color3.fromRGB(145, 75, 220), "ATMs: LIGADO")
+local atmEnabled = savedBool("atmEnabled", false)
+local atmButton = makeToggle("ToggleATMESP", 502, Color3.fromRGB(145, 75, 220), "ATMs: LIGADO")
 local function refreshATMButton()
     atmButton.Text = "ATMs: " .. (atmEnabled and "LIGADO" or "DESLIGADO")
     atmButton.BackgroundColor3 = atmEnabled and Color3.fromRGB(119, 70, 210) or Color3.fromRGB(48, 43, 58)
@@ -364,15 +497,15 @@ atmButton.Activated:Connect(function()
     refreshATMButton()
 end)
 refreshATMButton()
-local getATMDistance = makeDistanceSlider("Distância dos ATMs", 516, Color3.fromRGB(175, 105, 255))
+local getATMDistance, setATMDistance = makeDistanceSlider("Distância dos ATMs", 542, Color3.fromRGB(175, 105, 255), savedNumber("atmDistance", 250))
 
 -- Controles independentes dos dois NPCs da loja.
-local dealerHighlightEnabled = false
-local armoryHighlightEnabled = false
-local dealerMaxDistance = 250
-local armoryMaxDistance = 250
-local dealerGlowButton = makeToggle("ToggleDealerGlow", 570, Color3.fromRGB(210, 125, 35), "Dealer: LIGADO")
-local armoryGlowButton = makeToggle("ToggleArmoryGlow", 606, Color3.fromRGB(210, 125, 35), "ArmoryDealer: LIGADO")
+local dealerHighlightEnabled = savedBool("dealerEnabled", false)
+local armoryHighlightEnabled = savedBool("armoryEnabled", false)
+local dealerMaxDistance = savedNumber("dealerDistance", 250)
+local armoryMaxDistance = savedNumber("armoryDistance", 250)
+local dealerGlowButton = makeToggle("ToggleDealerGlow", 596, Color3.fromRGB(210, 125, 35), "Dealer: LIGADO")
+local armoryGlowButton = makeToggle("ToggleArmoryGlow", 632, Color3.fromRGB(210, 125, 35), "ArmoryDealer: LIGADO")
 
 -- Medidores independentes de alcance para cada NPC.
 local function makeShopDistanceMeter(title, y, getValue, setValue)
@@ -448,16 +581,16 @@ local function makeShopDistanceMeter(title, y, getValue, setValue)
     render()
 end
 
-makeShopDistanceMeter("Alcance do Dealer", 650,
+makeShopDistanceMeter("Alcance do Dealer", 676,
     function() return dealerMaxDistance end,
     function(v) dealerMaxDistance = v end)
-makeShopDistanceMeter("Alcance do ArmoryDealer", 694,
+makeShopDistanceMeter("Alcance do ArmoryDealer", 720,
     function() return armoryMaxDistance end,
     function(v) armoryMaxDistance = v end)
 
 -- ESP Trash: destaque e alcance independentes.
-local trashEnabled = false
-local trashButton = makeToggle("ToggleTrashESP", 734, Color3.fromRGB(150, 95, 45), "Trash: LIGADO")
+local trashEnabled = savedBool("trashEnabled", false)
+local trashButton = makeToggle("ToggleTrashESP", 760, Color3.fromRGB(150, 95, 45), "Trash: LIGADO")
 local function refreshTrashButton()
     trashButton.Text = "Trash: " .. (trashEnabled and "LIGADO" or "DESLIGADO")
     trashButton.BackgroundColor3 = trashEnabled and Color3.fromRGB(119, 70, 210) or Color3.fromRGB(48, 43, 58)
@@ -467,7 +600,66 @@ trashButton.Activated:Connect(function()
     refreshTrashButton()
 end)
 refreshTrashButton()
-local getTrashDistance = makeDistanceSlider("Distância do Trash", 774, Color3.fromRGB(150, 95, 45))
+local getTrashDistance, setTrashDistance = makeDistanceSlider("Distância do Trash", 800, Color3.fromRGB(150, 95, 45), savedNumber("trashDistance", 250))
+
+-- Night Vision fica como a última opção do menu.
+makeDiscordSwitch("ToggleNightVision", "Night Vision", 850,
+    function() return nightVisionEnabled end,
+    function(v) setNightVision(v) end)
+
+-- Salva todas as opções e alcances para carregar automaticamente na próxima execução.
+local saveButton = makeToggle("SaveConfiguration", 888, Color3.fromRGB(119, 70, 210), "SALVAR CONFIGURAÇÃO")
+local saveStatus = Instance.new("TextLabel")
+saveStatus.Name = "SaveConfigurationStatus"
+saveStatus.Size = UDim2.new(1, -20, 0, 18)
+saveStatus.Position = UDim2.fromOffset(10, 924)
+saveStatus.BackgroundTransparency = 1
+saveStatus.Text = canUseFiles and "Pronto para salvar configuração" or "Executor sem suporte a arquivos"
+saveStatus.TextColor3 = Color3.fromRGB(175, 165, 195)
+saveStatus.Font = Enum.Font.Gotham
+saveStatus.TextSize = 10
+saveStatus.Parent = panel
+
+local function saveConfiguration()
+    if not canUseFiles then
+        saveStatus.Text = "ERRO: executor sem writefile/readfile"
+        saveStatus.TextColor3 = Color3.fromRGB(255, 125, 125)
+        return
+    end
+    local config = {
+        playersEnabled = playersEnabled,
+        showJoaoName = showJoaoName,
+        showJoaoHP = showJoaoHP,
+        showJoaoDistance = showJoaoDistance,
+        showJoaoItem = showJoaoItem,
+        playerDistance = getJoaoDistance(),
+        registerEnabled = registerEnabled,
+        safesEnabled = safesEnabled,
+        registerDistance = getRegisterDistance(),
+        safesDistance = getSafesDistance(),
+        atmEnabled = atmEnabled,
+        atmDistance = getATMDistance(),
+        dealerEnabled = dealerHighlightEnabled,
+        armoryEnabled = armoryHighlightEnabled,
+        dealerDistance = dealerMaxDistance,
+        armoryDistance = armoryMaxDistance,
+        trashEnabled = trashEnabled,
+        trashDistance = getTrashDistance(),
+        nightVisionEnabled = nightVisionEnabled,
+        playerFilter = playerFilter,
+    }
+    local ok = pcall(function()
+        writefile(CONFIG_FILE, HttpService:JSONEncode(config))
+    end)
+    if ok then
+        saveStatus.Text = "CONFIGURAÇÃO SALVA!"
+        saveStatus.TextColor3 = Color3.fromRGB(130, 255, 165)
+    else
+        saveStatus.Text = "Falha ao gravar arquivo"
+        saveStatus.TextColor3 = Color3.fromRGB(255, 125, 125)
+    end
+end
+saveButton.Activated:Connect(saveConfiguration)
 
 -- O painel fica compacto; todos os controles ficam dentro de uma área rolável.
 panel.Size = UDim2.fromOffset(240, 650)
@@ -480,7 +672,7 @@ scroll.BorderSizePixel = 0
 scroll.ScrollBarThickness = 6
 scroll.ScrollBarImageColor3 = Color3.fromRGB(150, 165, 185)
 scroll.ScrollingDirection = Enum.ScrollingDirection.Y
-scroll.CanvasSize = UDim2.fromOffset(0, 850)
+scroll.CanvasSize = UDim2.fromOffset(0, 970)
 scroll.AutomaticCanvasSize = Enum.AutomaticSize.None
 scroll.Parent = panel
 
@@ -910,7 +1102,6 @@ local function updateESP()
             local head = character and character:FindFirstChild("Head")
             local distance = targetRoot and (targetRoot.Position - root.Position).Magnitude or math.huge
             local active = playersEnabled and targetRoot ~= nil and distance <= getJoaoDistance() and isPlayerAllowed(targetPlayer)
-
             if character then
                 if not playerHighlights[targetPlayer] then
                     local glow = Instance.new("Highlight")
